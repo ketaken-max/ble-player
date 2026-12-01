@@ -386,10 +386,54 @@
     let keepAliveTimer = null;
     let isBleBusy = false;
     let isAutoReconnecting = false;
+    let isConnecting = false;   // 手動接続の最中。維持パケットが割り込まないようにする
     let pendingCommand = null;   // 直近1コマンドだけ保持する（古い命令を機器に送らないため）。常に新しい配列を入れること（lastCommand そのものを代入しない。再flushの判定が「自分自身か否か」を配列の同一性で見ているため）
     let lastCommand    = null;   // 送信に成功した最後のコマンド（維持パケットに再利用）
     let bleWarned = false;   // 送信失敗の警告を1回に抑える（失敗が続く間は繰り返さない）。送信成功と切断で解く
+    let bleTimeoutStreak = 0; // 連続タイムアウト数。2回続いたら画面にも「通信が止まっています」と出す
     let writeSeq = 0;        // 書き込みの世代番号。切断後に古い promise が後始末をしないための印
+    // Windows の GATT では writeValueWithoutResponse の promise が解決せずに残ることがある。
+    // そのままにすると isBleBusy が true のままで、停止を含む以後の指令がすべて詰まる。
+    const BLE_WRITE_TIMEOUT_MS = 2000;
+
+    // 書き込みを時間で打ち切る。打ち切っても実際の書き込みは裏で続くが、
+    // Promise.race が先に決着するので、遅れて解決した結果で isBleBusy を触ることはない。
+    // 同じ特性への GATT 操作はキューに積まれるため、送り直した指令が古い指令より後に届く。
+    function writeWithTimeout(char, bytes, timeoutMs) {
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('BLE write timeout');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      });
+      let write;
+      try {
+        write = char.writeValueWithoutResponse(new Uint8Array(bytes));
+      } catch(e) {
+        // 同期で例外を投げる実装でも isBleBusy を立てたままにしない
+        clearTimeout(timer);
+        return Promise.reject(e);
+      }
+      return Promise.race([write, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    // 接続操作も返ってこないことがある（Windows の GATT）。「接続中…」のまま固まらないように打ち切る。
+    function withTimeout(promise, timeoutMs, label) {
+      let timer = null;
+      return new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(label + ' がタイムアウトしました');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+        promise.then(
+          value => { clearTimeout(timer); resolve(value); },
+          error => { clearTimeout(timer); reject(error); }
+        );
+      });
+    }
 
     // ─── コマンドのエンコード（方向 + 強さ×速度倍率） ───
     function encodeCommand(direction, strength) {
@@ -409,17 +453,21 @@
       const cmd = pendingCommand;
       const my = ++writeSeq;   // この書き込みの世代。古くなった promise の後始末は打ち切る（below）
       isBleBusy = true;
-      // 応答なし送信（WithoutResponse）でパケットを最速処理
-      bleChar.writeValueWithoutResponse(new Uint8Array(cmd))
+      let timedOut = false;
+      // 応答なし送信（WithoutResponse）でパケットを最速処理。
+      // 解決しない環境があるため、必ず時間で打ち切る（打ち切らないと停止が送れなくなる）。
+      writeWithTimeout(bleChar, cmd, BLE_WRITE_TIMEOUT_MS)
         .then(() => {
           if (my !== writeSeq) return;   // 途中で切断・再接続された書き込みの結果は使わない
           // 送信中に新しいコマンドが積まれていたらそれは残す。無条件に消すと、
           // 停止や方向変更が一度も送られず、機器が古い動きを維持し続ける。
           if (pendingCommand === cmd) pendingCommand = null;
           lastCommand = cmd; bleWarned = false;
+          noteBleWriteSuccess();
         })
         .catch(e => {
           if (my !== writeSeq) return;
+          if (e && e.name === 'TimeoutError') { timedOut = true; noteBleWriteTimeout(); }
           // 維持パケットは5秒ごとに失敗し続けるので、無間引きだとログが溢れる。
           // 失敗している間は1回だけ出し、送信成功・維持パケットの成功・切断のいずれでも解く
           // （onDisconnected にも解除がある）。なので、復旧後の新しい失敗は必ず出る。
@@ -430,19 +478,36 @@
           // 消してしまわない（消えると同一コマンドの並行送信になる）。
           if (my !== writeSeq) return;
           isBleBusy = false;
-          // 「積み上げず最新だけ送る」仕様はそのまま、書き込みが終わった直後に最新を流す。
-          // ただし積まれた「新しい」コマンドだけにする。失敗したコマンド自身をすぐにまた送ると、
-          // 切断済みのGATTへの書き込みが即 NetworkError で reject される状態では
-          // write → reject → re-flush が間隔なしに無限に回って（gattserverdisconnected が
-          // bleChar を消す前に抜けられないため）ページが止まりログが溢れる。
-          // 失敗したコマンドは従来のとおり維持パケット（5秒）か次のコマンドに任せる。
-          if (pendingCommand && pendingCommand !== cmd) flushPendingCommand();
+          // タイムアウトした指令は送り直す。ここで諦めると、停止が届かないまま
+          // 機器が最後の動きを続ける（維持パケットも isBleBusy で止まる）。
+          // 通常の失敗は、切断済みの GATT へ間隔なしで書き続けることになるので、
+          // 維持パケット（5秒）か次の指令に任せる。
+          if (timedOut || (pendingCommand && pendingCommand !== cmd)) flushPendingCommand();
         });
       return true;
     }
 
     // 何も指令していない状態での「停止」（再生停止・曲切り替え・終了時）
     function sendStop() { pendingCommand = encodeCommand(0, 0); return flushPendingCommand(); }
+
+    // 通信が復帰したら、タイムアウトで出した注意表示を戻す
+    function noteBleWriteSuccess() {
+      if (!bleTimeoutStreak) return;
+      bleTimeoutStreak = 0;
+      if (!isAutoReconnecting) {
+        hideDisconnected();
+        if (bleDevice) document.getElementById('bleLabel').textContent = (bleDevice.name || 'UFO SA') + ' 接続済';
+      }
+    }
+
+    // 連続タイムアウトは、実際には接続が死んでいる可能性が高い。
+    // 画面から手動で再接続できるようにして、機器が回り続けたまま詰まらないようにする。
+    function noteBleWriteTimeout() {
+      bleTimeoutStreak++;
+      if (bleTimeoutStreak === 2) {
+        showDisconnected('通信が止まっています — 「UFO SA を再接続」で復旧できます');
+      }
+    }
 
     // ─── 修正版 startConnect ───    // ─── 修正版 startConnect ───
     // autoPickFolder=false のとき（メイン画面からの再接続）はフォルダ選択を開かない
@@ -452,13 +517,21 @@
       const scr = document.getElementById('connect-screen');
       btn.disabled = true; btn.textContent = '接続中…'; err.textContent = '';
       scr.classList.add('connecting');
+      isConnecting = true;
       try {
         // ポップアップを出す処理（ここが一番最初に最優先で実行される必要があります）
         bleDevice = await navigator.bluetooth.requestDevice({ filters:[{name:'UFOSA'}], optionalServices:[UFO_SERVICE] });
         
-        bleServer = await bleDevice.gatt.connect(); 
-        const service = await bleServer.getPrimaryService(UFO_SERVICE);
-        bleChar = await service.getCharacteristic(UFO_CHAR);
+        bleServer = await withTimeout(bleDevice.gatt.connect(), 10000, '接続');
+        const service = await withTimeout(bleServer.getPrimaryService(UFO_SERVICE), 5000, 'サービスの取得');
+        bleChar = await withTimeout(service.getCharacteristic(UFO_CHAR), 5000, 'キャラクタリスティックの取得');
+
+        // 前の接続で書き込みが返ってこなかった場合、その「送信中」と世代を新しい接続へ持ち越さない。
+        // 持ち越すと、手動で再接続しても送信が isBleBusy で全部弾かれる。
+        writeSeq++;
+        isBleBusy = false;
+        bleWarned = false;
+        bleTimeoutStreak = 0;
         
         // ★ 接続がすべて成功したあとに、対策Bのタイマーを起動する
         startWindowsKeepAlive();
@@ -488,6 +561,8 @@
           // デバイス選択窓を閉じた（選ばなかった）ときは、何も変わらないのでその旨だけ出す
           document.getElementById('bleLabel').textContent = '接続を取り消しました（もう一度「UFO SA を再接続」で選べます）';
         }
+      } finally {
+        isConnecting = false;
       }
     }
 
@@ -503,16 +578,21 @@
       if (keepAliveTimer) clearInterval(keepAliveTimer);
       keepAliveTimer = setInterval(async () => {
         if (!bleChar || isBleBusy) return;
+        // 手動の再接続・自動再接続の最中は、古い接続へ維持パケットを打たない
+        if (isConnecting || isAutoReconnecting) return;
+        // 切断イベントが来ていないのに GATT が切れていることがある。ここで拾って復旧する。
+        if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected === false) { onDisconnected(); return; }
         if (pendingCommand) { flushPendingCommand(); return; }
         if (!lastCommand) return;      // まだ何も送っていないときは打たない
         const my = ++writeSeq;         // 世代（切断で古くなったら後始末をしない）
         isBleBusy = true;
         try {
-          await bleChar.writeValueWithoutResponse(new Uint8Array(lastCommand));
-          if (my === writeSeq) bleWarned = false;   // 復帰したので、次の失敗は再び出す
+          await writeWithTimeout(bleChar, lastCommand, BLE_WRITE_TIMEOUT_MS);
+          if (my === writeSeq) { bleWarned = false; noteBleWriteSuccess(); }   // 復帰したので、次の失敗は再び出す
         } catch(e) {
           // 失敗してもドライバ層は叩ける。間引きは送信と同じ旗でまとめる（同じ障害なのに2種類の顔を持たせない）。
           // 5秒ごとに溢れるのを防ぎ、成功時・切断時に解くので、復帰後の新しい失敗は必ず出る。
+          if (my === writeSeq && e && e.name === 'TimeoutError') noteBleWriteTimeout();
           if (my === writeSeq && !bleWarned) { bleWarned = true; console.warn('維持パケットの送信に失敗:', e); }
         } finally {
           if (my !== writeSeq) return;   // 古い書き込みが後で解決しても、再接続後の「送信中」を消さない
@@ -570,6 +650,9 @@
 
     // ─── 修正版 onDisconnected（切断されたら0.1秒で自動復帰する） ───
     async function onDisconnected() {
+      // GATT の監視と切断イベントの両方から来ることがある。二重に走らせない。
+      // 手動の再接続中は、そちらに任せる（古い接続の切断イベントで横から繋ぎ直さない）。
+      if (isAutoReconnecting || isConnecting) return;
       if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
       bleChar = null;
       // 書き込みの最中に切れると、promise が解決せずに isBleBusy が true のまま残ることがある
@@ -582,6 +665,7 @@
       // 間引きの旗も解く。このままだと、再接続後の新しい失敗の1回目が出ない（復旧したのに
       // ログに出ない）。
       bleWarned = false;
+      bleTimeoutStreak = 0;
       
       // もし意図しない切断（150秒の壁）であれば、ダイアログを出さずに自動再接続を試みる
       if (bleDevice && !isAutoReconnecting) {
@@ -592,9 +676,9 @@
         
         try {
           // ユーザーのポップアップなしで、前回のデバイスインスタンスからGATTを再接続
-          bleServer = await bleDevice.gatt.connect(); 
-          const service = await bleServer.getPrimaryService(UFO_SERVICE);
-          bleChar = await service.getCharacteristic(UFO_CHAR);
+          bleServer = await withTimeout(bleDevice.gatt.connect(), 10000, '再接続');
+          const service = await withTimeout(bleServer.getPrimaryService(UFO_SERVICE), 5000, 'サービスの取得');
+          bleChar = await withTimeout(service.getCharacteristic(UFO_CHAR), 5000, 'キャラクタリスティックの取得');
           
           // 再度タイマーを起動し、切れる直前の状態を機器に送り直す
           startWindowsKeepAlive();
