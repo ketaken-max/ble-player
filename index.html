@@ -1581,7 +1581,7 @@
       processBLESchedule(player.currentTime * 1000);
     }
 
-    // timeupdate は約4Hzしか来ないため、rAFで再生位置を照合する（time_ms はミリ秒）
+    // timeupdate は約4Hzしか来ないため、rAFで再生位置を照合する（内部の time_ms はミリ秒）
     function scheduleTicker() {
       scheduleTickerId = requestAnimationFrame(scheduleTicker);
       tickSchedule();
@@ -1647,7 +1647,8 @@
           // 数値でない・空の強さは 0 として扱う（欄が無い行と同じ扱いにして件数に含める）
           if (parts[2] === '' || !Number.isFinite(s)) { fixed++; s = 0; }
           schedule.push({
-            time_ms: t,
+            // CSV の時間は 1/10 秒（デシ秒）。内部は ms で持つ（t=1 なら 100ms）
+            time_ms: t * 100,
             direction: Number(parts[1]) === 1 ? 1 : 0,          // 0/1 以外は右(0)として扱う
             strength: Math.max(0, Math.min(100, Math.round(s)))  // 0〜100 に収める
           });
